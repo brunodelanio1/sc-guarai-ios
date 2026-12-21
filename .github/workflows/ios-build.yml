@@ -1,0 +1,236 @@
+name: iOS Build (TestFlight)
+
+on:
+  workflow_dispatch:
+
+env:
+  APP_DIR: ios
+  PROJECT: SCGuarai.xcodeproj
+  WORKSPACE: SCGuarai.xcworkspace
+  SCHEME: SCGuarai
+  BUNDLE_ID: com.sportclubguarai.app
+  TEAM_ID: 3QYS8AW46V
+  PROFILE_NAME: SC Guarai App Store
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 180
+    env:
+      APP_STORE_CONNECT_KEY_IDENTIFIER: ${{ secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
+      APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+      APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: cocoapods-${{ runner.os }}-${{ hashFiles('ios/Podfile') }}
+          restore-keys: |
+            cocoapods-${{ runner.os }}-
+
+      - name: Select Xcode 26
+        run: |
+          set -euo pipefail
+          VER=$(ls /Applications | sed -nE 's/^Xcode_(26(\.[0-9]+)*)\.app$/\1/p' | sort -V | tail -1)
+          if [ -z "$VER" ]; then
+            echo "::error::Nenhum Xcode 26 encontrado neste runner. Instalados:"
+            ls /Applications | grep -i xcode || true
+            exit 1
+          fi
+          echo "Usando Xcode $VER"
+          sudo xcode-select -s "/Applications/Xcode_${VER}.app/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          pod --version >/dev/null 2>&1 || sudo gem install cocoapods --no-document
+          fastlane --version >/dev/null 2>&1 || brew install fastlane
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet codemagic-cli-tools
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Create App Store Connect API key file
+        run: |
+          set -euo pipefail
+          for v in APP_STORE_CONNECT_KEY_IDENTIFIER APP_STORE_CONNECT_ISSUER_ID APP_STORE_CONNECT_PRIVATE_KEY; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Secret $v não está configurado"
+              exit 1
+            fi
+          done
+          python3 - <<'PY'
+          import json, os
+          json.dump({
+              "key_id": os.environ["APP_STORE_CONNECT_KEY_IDENTIFIER"],
+              "issuer_id": os.environ["APP_STORE_CONNECT_ISSUER_ID"],
+              "key": os.environ["APP_STORE_CONNECT_PRIVATE_KEY"],
+              "in_house": False,
+          }, open("api_key.json", "w"))
+          PY
+
+      - name: Setup keychain
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "KEYCHAIN_PASSWORD=$KEYCHAIN_PASSWORD" >> "$GITHUB_ENV"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security set-keychain-settings -lut 21600 build.keychain
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          security list-keychains -d user -s build.keychain $(security list-keychains -d user | tr -d '"')
+          security default-keychain -s build.keychain
+
+      - name: Import distribution certificate
+        id: cert
+        env:
+          CERT_B64: ${{ secrets.CERTIFICATE_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.CERTIFICATE_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CERT_PASSWORD" ]; then
+            echo "::error::Configure o secret CERTIFICATE_P12_PASSWORD (use uma senha forte)"
+            exit 1
+          fi
+          if [ -n "$CERT_B64" ]; then
+            echo "$CERT_B64" | base64 --decode > certificate.p12
+            security import certificate.p12 -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k build.keychain
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain > /dev/null
+            security find-identity -v -p codesigning build.keychain
+            echo "new_cert=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "CERTIFICATE_P12_BASE64 está vazio: vou criar um certificado novo (primeira execução)."
+            echo "new_cert=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create distribution certificate (first run only)
+        if: steps.cert.outputs.new_cert == 'true'
+        env:
+          CERT_PASSWORD: ${{ secrets.CERTIFICATE_P12_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p cert_out
+          fastlane run cert \
+            api_key_path:"$PWD/api_key.json" \
+            team_id:"$TEAM_ID" \
+            development:false \
+            keychain_path:"$HOME/Library/Keychains/build.keychain-db" \
+            keychain_password:"$KEYCHAIN_PASSWORD" \
+            output_path:"$PWD/cert_out"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain > /dev/null
+          security export -k build.keychain -t identities -f pkcs12 -P "$CERT_PASSWORD" -o cert_out/certificate.p12
+          base64 -i cert_out/certificate.p12 | tr -d '\n' > certificate-p12.txt
+          security find-identity -v -p codesigning build.keychain
+
+      - name: Upload certificate artifact (first run only)
+        if: steps.cert.outputs.new_cert == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: certificate-p12
+          path: certificate-p12.txt
+          retention-days: 1
+
+      - name: Download provisioning profile (fastlane sigh)
+        run: |
+          set -euo pipefail
+          mkdir -p profiles
+          fastlane sigh \
+            --api_key_path "$PWD/api_key.json" \
+            --app_identifier "$BUNDLE_ID" \
+            --team_id "$TEAM_ID" \
+            --provisioning_name "$PROFILE_NAME" \
+            --output_path profiles \
+            --force \
+            --skip_install
+          ls -la profiles
+
+      - name: Install provisioning profile
+        run: |
+          set -euo pipefail
+          PROFILE_FILE="$(ls profiles/*.mobileprovision | head -1)"
+          security cms -D -i "$PROFILE_FILE" > profile.plist
+          UUID="$(/usr/libexec/PlistBuddy -c 'Print UUID' profile.plist)"
+          NAME="$(/usr/libexec/PlistBuddy -c 'Print Name' profile.plist)"
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE_FILE" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+          echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
+          echo "PROFILE_ACTUAL_NAME=$NAME" >> "$GITHUB_ENV"
+          echo "Perfil instalado: $NAME ($UUID)"
+
+      - name: Point Xcode project at the profile
+        run: |
+          set -euo pipefail
+          sed -i '' "s|PROVISIONING_PROFILE_SPECIFIER = \"$PROFILE_NAME\";|PROVISIONING_PROFILE_SPECIFIER = \"$PROFILE_ACTUAL_NAME\";|" "$APP_DIR/$PROJECT/project.pbxproj"
+          grep -nE "PROVISIONING_PROFILE_SPECIFIER|DEVELOPMENT_TEAM|CODE_SIGN_(STYLE|IDENTITY)" "$APP_DIR/$PROJECT/project.pbxproj"
+
+      - name: Install Pods
+        working-directory: ios
+        run: pod install
+
+      - name: Archive
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild archive \
+            -workspace "$APP_DIR/$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/$SCHEME.xcarchive" \
+            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"
+
+      - name: Export IPA
+        run: |
+          set -euo pipefail
+          cat > ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>teamID</key>
+            <string>$TEAM_ID</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>signingCertificate</key>
+            <string>Apple Distribution</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>$BUNDLE_ID</key>
+              <string>$PROFILE_UUID</string>
+            </dict>
+            <key>uploadSymbols</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          xcodebuild -exportArchive \
+            -archivePath "$PWD/build/$SCHEME.xcarchive" \
+            -exportPath "$PWD/build/export" \
+            -exportOptionsPlist ExportOptions.plist
+          ls -la build/export
+
+      - name: Upload to TestFlight
+        run: |
+          set -euo pipefail
+          IPA="$(ls build/export/*.ipa | head -1)"
+          echo "Enviando $IPA"
+          app-store-connect publish --path "$IPA"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa
+          path: build/export/*.ipa
+          retention-days: 7
+
+      - name: Cleanup
+        if: always()
+        run: |
+          security delete-keychain build.keychain || true
+          rm -f certificate.p12 api_key.json
