@@ -1,0 +1,18 @@
+platform :ios, '15.0'
+
+target 'SCGuarai' do
+  use_frameworks!
+
+  # Firebase Messaging (vem do template do PWABuilder)
+  pod 'Firebase/Messaging'
+end
+
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+      # Pods não assinam sozinhos; o app assina tudo na hora de embutir
+      config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+    end
+  end
+end
