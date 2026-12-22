@@ -155,6 +155,9 @@ extension ViewController: WKUIDelegate, WKDownloadDelegate {
                 }
                 if (navigationAction.navigationType == .other &&
                     navigationAction.value(forKey: "syntheticClickType") as! Int == 0 &&
+                    // links externos no frame principal (ex.: Mercado Pago) NAO carregam no webview
+                    // (limitado aos dominios do app); abrem no Safari embutido logo abaixo
+                    (navigationAction.targetFrame?.isMainFrame != true) &&
                     (navigationAction.targetFrame != nil) &&
                     // no error here, fake warning
                     (navigationAction.sourceFrame != nil)
@@ -170,6 +173,7 @@ extension ViewController: WKUIDelegate, WKDownloadDelegate {
                 if ["http", "https"].contains(requestUrl.scheme?.lowercased() ?? "") {
                     // Can open with SFSafariViewController
                     let safariViewController = SFSafariViewController(url: requestUrl)
+                    safariViewController.delegate = self
                     self.present(safariViewController, animated: true, completion: nil)
                 } else {
                     // Scheme is not supported or no scheme is given, use openURL
@@ -378,5 +382,13 @@ extension ViewController: WKUIDelegate, WKDownloadDelegate {
 
         self.openFile(url: fileURL)
         completionHandler(fileURL)
+    }
+}
+
+// Ao fechar o Safari embutido (ex.: depois do pagamento), recarrega a pagina atual
+// para o app mostrar o estado atualizado (plano ativo etc.)
+extension ViewController: SFSafariViewControllerDelegate {
+    func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
+        SCGuarai.webView?.reload()
     }
 }
